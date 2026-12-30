@@ -82,6 +82,7 @@ the reasoning phase.
 | `Dockerfile` | `FROM vllm/vllm-openai:qwen4` (pinned digest) + the ten patches + entrypoint |
 | `entrypoint.sh` | Builds the `vllm serve` command line from environment variables |
 | `run.sh` | Host-side launcher: builds the image if missing, starts the `qwen4` container |
+| `start.sh` | Starts `run-fast.sh` and the dashboard web server together |
 | `run-fast.sh` | `run.sh` with the fastest measured settings as defaults |
 | `download.sh` | Downloads models with the `hf` CLI from inside the image |
 | `patches/` | Build-time source patches for vLLM and FlashInfer (see [Patch notes](#patch-notes)) |
@@ -121,6 +122,21 @@ turns on vLLM's Rust frontend (`VLLM_USE_RUST_FRONTEND=1`, which can be
 safetensors loading.
 
 ## Run
+
+To start the server and the [usage dashboard](#usage-dashboard) together:
+
+```bash
+./start.sh                       # detached; waits until ready and prints both URLs
+./start.sh --build               # rebuild the image first (needed after a git pull)
+./start.sh --stop                # stop both
+```
+
+`start.sh` runs `run-fast.sh` with the Python frontend and allows the dashboard's
+origin. Set `SPARK_HOST` if you browse to the Spark by something other than its
+host name. The dashboard is on port 8080 (`DASHBOARD_PORT=`), reachable on every
+interface unless you set `DASHBOARD_BIND=`. It does not restart after a reboot.
+
+To run the server alone:
 
 ```bash
 ./run-fast.sh                    # fastest config, foreground, log tee'd to logs/
@@ -234,7 +250,7 @@ what `run-fast.sh` changes.
 | `MODEL` | `RadixArk/Qwen4-35B-A3B-NVFP4` | | HF repo id or path inside the container |
 | `SERVED_NAME` | `spark` | | Model name clients use |
 | `MAX_MODEL_LEN` | `auto` | | Context length (`auto` = as much as fits) |
-| `GPU_MEM_UTIL` | `0.80` | | Fraction of unified memory vLLM may take |
+| `GPU_MEM_UTIL` | `0.65` | | Fraction of unified memory vLLM may take |
 | `MAX_NUM_SEQS` | `8` | | Max concurrent sequences |
 | `MAX_BATCHED_TOKENS` | `8192` | | Prefill chunk size |
 | `KV_CACHE_DTYPE` | `nvfp4` | | Target KV cache (`nvfp4`, `fp8`, `bfloat16`) |
