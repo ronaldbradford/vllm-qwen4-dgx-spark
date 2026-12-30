@@ -33,7 +33,7 @@ details{margin:12px 0}
 <h1>vLLM usage dashboard</h1>
 
 <div class="bar">
-  <input id="url" value="http://localhost:8000/metrics" aria-label="Metrics URL">
+  <input id="url" aria-label="Metrics URL">
   <button id="go">Start live</button>
   <button id="stop">Stop</button>
   <span id="msg"></span>
@@ -256,6 +256,8 @@ function parseLogs(text){
 }
 
 // ---------- wire up ----------
+// Default to vLLM on whichever host served this page; localhost when opened as a file.
+$("url").value = `http://${location.hostname || "localhost"}:8000/metrics`;
 setupCharts();
 $("go").onclick = startLive;
 $("stop").onclick = () => { stopLive(); say("stopped"); };

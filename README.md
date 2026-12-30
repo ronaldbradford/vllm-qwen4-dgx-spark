@@ -184,7 +184,21 @@ python3 -m http.server 8080 --bind 127.0.0.1 -d dashboard
 ```
 
 Open <http://localhost:8080>, set the URL to `http://<spark-host>:8000/metrics`
-and click **Start live**. You can also paste `/metrics` output or `docker logs`
+and click **Start live**.
+
+To serve the page from the Spark instead, run this there, from the repo:
+
+```bash
+nohup python3 -m http.server 8080 -d dashboard > /tmp/dashboard.log 2>&1 &
+```
+
+Start vLLM with `ALLOWED_ORIGINS='["http://<spark-host>:8080"]'` and open
+`http://<spark-host>:8080`; the URL field already points at port 8000 on that
+host. The origin must match the address in your browser exactly. This serves
+`dashboard/` to anyone who can reach port 8080; add `--bind <ip>` to limit it
+to one interface.
+
+You can also paste `/metrics` output or `docker logs`
 output into the page and click **Parse**, which needs no server changes.
 
 ### Claude Code client
