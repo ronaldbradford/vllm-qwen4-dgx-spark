@@ -85,6 +85,7 @@ the reasoning phase.
 | `run-fast.sh` | `run.sh` with the fastest measured settings as defaults |
 | `download.sh` | Downloads models with the `hf` CLI from inside the image |
 | `patches/` | Build-time source patches for vLLM and FlashInfer (see [Patch notes](#patch-notes)) |
+| `dashboard/index.html` | Browser [usage dashboard](#usage-dashboard) for `/metrics` and logs |
 | `bench/decode.py` | Single-request decode benchmark |
 | `bench/smoke.py` | Reasoning-parser, tool-call and decode smoke test |
 | `bench/benchy.sh` | Runs [llama-benchy](https://github.com/eugr/llama-benchy) inside the image against the server |
@@ -115,7 +116,8 @@ patch that reports a missing anchor.
 
 The image sets `TORCH_CUDA_ARCH_LIST`, `FLASHINFER_CUDA_ARCH_LIST` and
 `CUTE_DSL_ARCH` to SM 12.1a, so any JIT kernels target only the Spark. It also
-turns on vLLM's Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) and GPU-side
+turns on vLLM's Rust frontend (`VLLM_USE_RUST_FRONTEND=1`, which can be
+[overridden at run time](#frontend-and-browser-access)) and GPU-side
 safetensors loading.
 
 ## Run
@@ -146,6 +148,67 @@ Every setting below is an environment variable, for example:
 MAX_NUM_SEQS=16 GPU_MEM_UTIL=0.85 ./run-fast.sh -d
 MODEL=/root/.cache/huggingface/my-local-ckpt ./run.sh
 ```
+
+### Frontend and browser access
+
+To use vLLM's Python frontend instead of the image's default Rust one:
+
+```bash
+VLLM_USE_RUST_FRONTEND=0 ./run-fast.sh -d
+```
+
+A web page served from another origin, such as a dashboard that reads
+`/metrics`, is blocked by the browser unless its origin is allowed. Set
+`ALLOWED_ORIGINS` to a JSON list:
+
+```bash
+VLLM_USE_RUST_FRONTEND=0 ALLOWED_ORIGINS='["http://localhost:8080"]' ./run-fast.sh -d
+```
+
+`'["*"]'` allows every origin, which lets any website open in a browser that
+can reach the server call it.
+
+`ALLOWED_ORIGINS` is read by `entrypoint.sh`, which is copied into the image.
+If your image was built before this setting existed, rebuild it once by adding
+`--build`.
+
+### Usage dashboard
+
+`dashboard/index.html` is a single page with no dependencies that runs in your
+browser, so it adds nothing to the Spark's memory use. Start the server with
+`ALLOWED_ORIGINS='["http://localhost:8080"]'` as above, then on your own
+machine, from a clone of this repo:
+
+```bash
+python3 -m http.server 8080 --bind 127.0.0.1 -d dashboard
+```
+
+Open <http://localhost:8080>, set the URL to `http://<spark-host>:8000/metrics`
+and click **Start live**. You can also paste `/metrics` output or `docker logs`
+output into the page and click **Parse**, which needs no server changes.
+
+### Claude Code client
+
+To point [Claude Code](https://code.claude.com/docs) at this server, add this
+to `~/.zshrc` or `~/.bashrc` on your own machine, with your Spark's host name:
+
+```bash
+export SPARK_HOST=tiger
+claude-spark() {
+  ANTHROPIC_BASE_URL=http://${SPARK_HOST}:8000 \
+  ANTHROPIC_AUTH_TOKEN=localmodel \
+  ANTHROPIC_API_KEY="" \
+  ANTHROPIC_DEFAULT_OPUS_MODEL=spark \
+  ANTHROPIC_DEFAULT_SONNET_MODEL=spark \
+  ANTHROPIC_DEFAULT_HAIKU_MODEL=spark \
+  CLAUDE_CODE_MAX_CONTEXT_TOKENS=262144 \
+  claude --model spark --permission-mode default "$@"
+}
+```
+
+Then run `claude-spark`. `spark` is the default `SERVED_NAME`; change the model
+names if you set another. The server is started without an API key, so the
+token value is a placeholder.
 
 ## Configuration reference
 
@@ -183,6 +246,8 @@ what `run-fast.sh` changes.
 | `PERF_MODE` | `interactivity` | | vLLM `--performance-mode` |
 | `VLLM_EXTRA_ARGS` | unset | | Extra `vllm serve` args (word-split, so no spaces inside values) |
 | `DOCKER_ENV` | unset | | Extra container environment, `"A=1 B=2"` (word-split), e.g. `QWEN4_GB10_PLANS=0` |
+| `ALLOWED_ORIGINS` | unset | | CORS origins as a JSON list, e.g. `'["*"]'` (`--allowed-origins`) |
+| `VLLM_USE_RUST_FRONTEND` | `1` (set by the image) | | `0` uses the Python frontend |
 | `HF_TOKEN` | unset | | Forwarded by name if set in your shell |
 
 Fixed flags: `--enable-prefix-caching --enable-chunked-prefill

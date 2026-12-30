@@ -89,6 +89,8 @@ fi
 # QUANT_CONFIG: online per-layer quantization of the checkpoint's BF16 layers
 # (JSON for --quantization-config; passed as one argument, so regexes are safe).
 [[ -n "${QUANT_CONFIG:-}" ]] && args+=(--quantization-config "$QUANT_CONFIG")
+# ALLOWED_ORIGINS: JSON list of browser origins allowed by CORS (unset = none).
+[[ -n "${ALLOWED_ORIGINS:-}" ]] && args+=(--allowed-origins "$ALLOWED_ORIGINS")
 # shellcheck disable=SC2206
 [[ -n "${VLLM_EXTRA_ARGS:-}" ]] && args+=(${VLLM_EXTRA_ARGS})
 

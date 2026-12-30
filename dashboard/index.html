@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>vLLM usage dashboard</title>
+<style>
+:root{--bg:#fff;--fg:#1a1a1a;--mut:#666;--card:#f4f5f7;--line:#d8dbe0;--a:#2563eb;--b:#16a34a;--c:#d97706}
+@media(prefers-color-scheme:dark){:root{--bg:#14161a;--fg:#e6e6e6;--mut:#9aa0a6;--card:#1d2026;--line:#333842;--a:#60a5fa;--b:#4ade80;--c:#fbbf24}}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,sans-serif;max-width:1100px;margin-inline:auto}
+h1{font-size:18px;margin:0 0 12px}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+input,textarea,button{font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
+input{min-width:260px;flex:1}
+button{cursor:pointer}
+textarea{width:100%;height:110px;font:12px monospace}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin:12px 0}
+.card{background:var(--card);border-radius:8px;padding:10px}
+.card b{display:block;font-size:22px}
+.card span{color:var(--mut);font-size:12px}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
+.chart h2{font-size:13px;margin:0 0 4px;color:var(--mut);font-weight:600}
+canvas{width:100%;height:120px;background:var(--card);border-radius:8px;display:block}
+#msg{color:var(--mut);font-size:12px}
+.err{color:#dc2626!important}
+.row{display:grid;grid-template-columns:70px 1fr 40px;gap:8px;align-items:center;font-size:12px}
+.row i{display:block;height:10px;background:var(--a);border-radius:3px}
+details{margin:12px 0}
+</style>
+</head>
+<body>
+<h1>vLLM usage dashboard</h1>
+
+<div class="bar">
+  <input id="url" value="http://localhost:8000/metrics" aria-label="Metrics URL">
+  <button id="go">Start live</button>
+  <button id="stop">Stop</button>
+  <span id="msg"></span>
+</div>
+
+<details>
+  <summary>Or paste /metrics output or logs</summary>
+  <textarea id="logs" placeholder="Paste /metrics output or docker logs here"></textarea>
+  <button id="parse">Parse</button>
+</details>
+
+<div class="grid" id="cards"></div>
+<div class="charts" id="hist"></div>
+<div class="charts" id="charts"></div>
+
+<script>
+"use strict";
+const POLL_MS = 5000, MAX_POINTS = 360;
+const $ = id => document.getElementById(id);
+const SERIES = [
+  {key:"gen",  title:"Generation tokens/s", color:"--a"},
+  {key:"prompt", title:"Prompt tokens/s (incl. cached)", color:"--b"},
+  {key:"run",  title:"Running requests", color:"--c"},
+  {key:"kv",   title:"KV cache usage %", color:"--a"},
+  {key:"prefix", title:"Prefix cache hit %", color:"--b"},
+  {key:"spec", title:"Spec-decode acceptance %", color:"--c"},
+];
+let data = Object.fromEntries(SERIES.map(s => [s.key, []]));
+let totals = {}, timer = null, prev = null;
+
+// ---------- rendering ----------
+const cssVar = n => getComputedStyle(document.documentElement).getPropertyValue(n);
+function setupCharts(){
+  $("charts").innerHTML = SERIES.map(s =>
+    `<div class="chart"><h2>${s.title}</h2><canvas id="c-${s.key}"></canvas></div>`).join("");
+}
+function draw(){
+  for (const s of SERIES){
+    const cv = $("c-"+s.key), pts = data[s.key];
+    const w = cv.width = cv.clientWidth * devicePixelRatio, h = cv.height = cv.clientHeight * devicePixelRatio;
+    const ctx = cv.getContext("2d");
+    ctx.clearRect(0,0,w,h);
+    if (pts.length < 2) continue;
+    const max = Math.max(...pts, 1e-9) * 1.1;
+    ctx.strokeStyle = cssVar(s.color); ctx.lineWidth = 2 * devicePixelRatio;
+    ctx.beginPath();
+    pts.forEach((v,i) => {
+      const x = i/(pts.length-1)*w, y = h - v/max*(h-14*devicePixelRatio) - 2;
+      i ? ctx.lineTo(x,y) : ctx.moveTo(x,y);
+    });
+    ctx.stroke();
+    ctx.fillStyle = cssVar("--mut"); ctx.font = `${11*devicePixelRatio}px system-ui`;
+    ctx.fillText(`max ${max.toFixed(1)}   now ${pts[pts.length-1].toFixed(1)}`, 4, 12*devicePixelRatio);
+  }
+  $("cards").innerHTML = Object.entries(totals).map(([k,v]) =>
+    `<div class="card"><b>${v}</b><span>${k}</span></div>`).join("");
+}
+function say(t, err){ const m=$("msg"); m.textContent=t; m.className = err ? "err" : ""; }
+
+// ---------- live mode: Prometheus /metrics ----------
+function parseProm(text){
+  const out = {};
+  for (const line of text.split("\n")){
+    if (!line || line[0] === "#") continue;
+    const m = line.match(/^([a-zA-Z_:][\w:]*)(\{[^}]*\})?\s+(\S+)/);
+    if (!m) continue;
+    const v = Number(m[3]);
+    out[m[1]] = (out[m[1]] || 0) + (Number.isFinite(v) ? v : 0); // sum across labels
+  }
+  return out;
+}
+const pick = (m, ...names) => { for (const n of names) if (n in m) return m[n]; return 0; };
+const push = (key, v) => { data[key] = [...data[key], v].slice(-MAX_POINTS); };
+const pct = (a, b) => b > 0 ? a / b * 100 : 0;
+
+function ingest(m, now){
+  const cur = {
+    t: now,
+    prompt: pick(m,"vllm:prompt_tokens_total"),
+    gen: pick(m,"vllm:generation_tokens_total"),
+    pq: pick(m,"vllm:prefix_cache_queries_total","vllm:gpu_prefix_cache_queries_total"),
+    ph: pick(m,"vllm:prefix_cache_hits_total","vllm:gpu_prefix_cache_hits_total"),
+    sa: pick(m,"vllm:spec_decode_num_accepted_tokens_total"),
+    sd: pick(m,"vllm:spec_decode_num_draft_tokens_total"),
+  };
+  if (prev && cur.gen >= prev.gen){ // skip the reading after a server restart resets counters
+    const dt = (cur.t - prev.t) / 1000;
+    push("gen", (cur.gen - prev.gen) / dt);
+    push("prompt", (cur.prompt - prev.prompt) / dt);
+    // no new tokens in this interval means there is no ratio to plot, not 0%
+    if (cur.pq > prev.pq) push("prefix", pct(cur.ph - prev.ph, cur.pq - prev.pq));
+    if (cur.sd > prev.sd) push("spec", pct(cur.sa - prev.sa, cur.sd - prev.sd));
+    push("run", pick(m,"vllm:num_requests_running"));
+    push("kv", pick(m,"vllm:kv_cache_usage_perc","vllm:gpu_cache_usage_perc") * 100);
+  }
+  prev = cur;
+  totals = summarize(m);
+}
+
+// Cards built from one /metrics reading. Absent metrics show "–", never a fake 0.
+function summarize(m){
+  const has = n => n in m;
+  const val = (...names) => { const n = names.find(has); return n ? m[n].toLocaleString() : "–"; };
+  const avg = (name, scale = 1, digits = 2) => m[name+"_count"] > 0
+    ? (m[name+"_sum"] / m[name+"_count"] * scale).toFixed(digits) : "–";
+  const perTok = m["vllm:request_time_per_output_token_seconds_sum"] /
+    m["vllm:request_time_per_output_token_seconds_count"];
+  const q = pick(m,"vllm:prefix_cache_queries_total","vllm:gpu_prefix_cache_queries_total");
+  const sd = pick(m,"vllm:spec_decode_num_draft_tokens_total");
+  return {
+    "Requests completed": val("vllm:e2e_request_latency_seconds_count","vllm:request_success_total"),
+    "Running": val("vllm:num_requests_running"),
+    "Waiting": val("vllm:num_requests_waiting"),
+    "Prompt tokens": val("vllm:prompt_tokens_total"),
+    "Generated tokens": val("vllm:generation_tokens_total"),
+    "Avg decode tok/s per request": perTok > 0 ? (1/perTok).toFixed(1) : "–",
+    "Avg latency (s)": avg("vllm:e2e_request_latency_seconds"),
+    "Avg queue (s)": avg("vllm:request_queue_time_seconds",1,3),
+    "Avg prefill (s)": avg("vllm:request_prefill_time_seconds"),
+    "Avg decode (s)": avg("vllm:request_decode_time_seconds"),
+    "Avg TTFT (s)": avg("vllm:time_to_first_token_seconds"),
+    "Avg uncached prompt tokens": avg("vllm:request_prefill_kv_computed_tokens",1,0),
+    "Preemptions": val("vllm:request_num_preemptions_sum"),
+    "Avg request size (KB)": avg("http_request_size_bytes",1/1024,0),
+    "Prefix hit % (all time)": q > 0 ? pct(pick(m,"vllm:prefix_cache_hits_total","vllm:gpu_prefix_cache_hits_total"), q).toFixed(1) : "–",
+    "Draft accept % (all time)": sd > 0 ? pct(pick(m,"vllm:spec_decode_num_accepted_tokens_total"), sd).toFixed(1) : "–",
+  };
+}
+
+// Latency histogram (cumulative buckets -> per-bucket counts) and HTTP status counts.
+function drawBars(text){
+  const buckets = {}, status = {};
+  for (const line of text.split("\n")){
+    let m = line.match(/^vllm:e2e_request_latency_seconds_bucket\{.*?le="([^"]+)".*\}\s+(\S+)/);
+    if (m) buckets[m[1]] = (buckets[m[1]] || 0) + Number(m[2]);
+    m = line.match(/^http_requests_total\{(.*)\}\s+(\S+)/);
+    if (m){
+      const tag = k => (m[1].match(new RegExp(k+'="([^"]*)"')) || [])[1];
+      const key = `${tag("method")} ${tag("status")}`;
+      status[key] = (status[key] || 0) + Number(m[2]);
+    }
+  }
+  const sorted = Object.entries(buckets).sort((a,b) => Number(a[0].replace("+Inf","Infinity")) - Number(b[0].replace("+Inf","Infinity")));
+  const lat = sorted.map(([le,v],i) => [le === "+Inf" ? "more" : `≤ ${le}s`, v - (i ? sorted[i-1][1] : 0)]).filter(r => r[1] > 0);
+  const esc = t => t.replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
+  const block = (title, rows) => {
+    if (!rows.length) return "";
+    const max = Math.max(...rows.map(r => r[1]), 1);
+    return `<div class="chart"><h2>${title}</h2>` + rows.map(([k,v]) =>
+      `<div class="row"><span>${esc(k)}</span><span><i style="width:${v/max*100}%"></i></span><span>${v}</span></div>`).join("") + "</div>";
+  };
+  $("hist").innerHTML = block("Request latency distribution", lat) + block("HTTP requests by status", Object.entries(status));
+}
+
+function parseSnapshot(text){
+  data = Object.fromEntries(SERIES.map(s => [s.key, []]));
+  totals = summarize(parseProm(text));
+  drawBars(text);
+  $("charts").hidden = true; // rates need two readings
+  say("metrics snapshot (rate charts need live mode)");
+  draw();
+}
+
+async function poll(){
+  try{
+    const r = await fetch($("url").value, {cache:"no-store"});
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const text = await r.text();
+    ingest(parseProm(text), Date.now());
+    drawBars(text);
+    say("live · " + new Date().toLocaleTimeString());
+    draw();
+  }catch(e){
+    say(e.message + " (CORS? start vLLM with --allowed-origins '[\"*\"]')", true);
+  }
+}
+function startLive(){
+  stopLive(); $("charts").hidden = false; data = Object.fromEntries(SERIES.map(s => [s.key, []])); prev = null;
+  poll(); timer = setInterval(poll, POLL_MS);
+}
+function stopLive(){ if (timer) clearInterval(timer); timer = null; }
+
+// ---------- log mode ----------
+function parseLogs(text){
+  $("charts").hidden = false; $("hist").innerHTML = "";
+  data = Object.fromEntries(SERIES.map(s => [s.key, []]));
+  let posts = 0, errors = 0, drafted = 0, accepted = 0, peakGen = 0;
+  const num = (re, s) => { const m = s.match(re); return m ? parseFloat(m[1]) : null; };
+  for (const line of text.split("\n")){
+    if (/POST \/v1\/\S+ HTTP\/[\d.]+" 200/.test(line)) posts++;
+    else if (/HTTP\/[\d.]+" [45]\d\d/.test(line) && !/HEAD/.test(line)) errors++;
+    if (line.includes("loggers.py")){
+      const g = num(/generation throughput: ([\d.]+)/, line);
+      push("gen", g ?? 0);
+      push("prompt", num(/prompt throughput: ([\d.]+)/, line) ?? 0);
+      push("run", num(/Running: (\d+)/, line) ?? 0);
+      push("kv", num(/KV cache usage: ([\d.]+)/, line) ?? 0);
+      push("prefix", num(/Prefix cache hit rate: ([\d.]+)/, line) ?? 0);
+      peakGen = Math.max(peakGen, g ?? 0);
+    } else if (line.includes("SpecDecoding")){
+      push("spec", num(/Avg Draft acceptance rate: ([\d.]+)/, line) ?? 0);
+      accepted += num(/Accepted: (\d+) tokens/, line) ?? 0;
+      drafted += num(/Drafted: (\d+) tokens/, line) ?? 0;
+    }
+  }
+  const avg = a => a.length ? (a.reduce((x,y)=>x+y,0)/a.length).toFixed(1) : "–";
+  const active = data.gen.filter(v => v > 0);
+  totals = {
+    "Successful requests": posts,
+    "HTTP errors": errors,
+    "Avg gen tok/s (active)": avg(active),
+    "Peak gen tok/s": peakGen.toFixed(1),
+    "Avg draft accept %": avg(data.spec),
+    "Tokens accepted": accepted,
+    "Tokens drafted": drafted,
+    "Last prefix hit %": data.prefix.at(-1) ?? "–",
+  };
+  say(`parsed ${data.gen.length} samples`);
+  draw();
+}
+
+// ---------- wire up ----------
+setupCharts();
+$("go").onclick = startLive;
+$("stop").onclick = () => { stopLive(); say("stopped"); };
+$("parse").onclick = () => {
+  stopLive();
+  const text = $("logs").value;
+  (/^(vllm:|http_|# (HELP|TYPE) )/m.test(text) ? parseSnapshot : parseLogs)(text);
+};
+window.addEventListener("resize", draw);
+draw();
+</script>
+</body>
+</html>
